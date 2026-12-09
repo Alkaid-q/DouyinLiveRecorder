@@ -1,0 +1,150 @@
+name: Build Windows Desktop GUI (With Subtitle & AutoStart)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: 1. 拉取仓库代码
+        uses: actions/checkout@v4
+
+      - name: 2. 安装 Node.js 环境
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 3. 安装 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 4. 自动构建前端界面 (ui_dist)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "frontend\src" -Force | Out-Null
+
+          @'
+          {
+            "name": "dlr-gui-frontend",
+            "private": true,
+            "type": "module",
+            "scripts": { "build": "vite build" },
+            "dependencies": {
+              "lucide-react": "^0.468.0",
+              "react": "^18.3.1",
+              "react-dom": "^18.3.1"
+            },
+            "devDependencies": {
+              "@tailwindcss/vite": "^4.0.0",
+              "@vitejs/plugin-react": "^4.3.4",
+              "tailwindcss": "^4.0.0",
+              "vite": "^6.0.0"
+            }
+          }
+          '@ | Set-Content -Path "frontend\package.json" -Encoding UTF8
+
+          @'
+          <!doctype html>
+          <html lang="zh-CN">
+            <head>
+              <meta charset="UTF-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+              <title>DouyinLiveRecorder 桌面端</title>
+            </head>
+            <body>
+              <div id="root"></div>
+              <script type="module" src="/src/main.jsx"></script>
+            </body>
+          </html>
+          '@ | Set-Content -Path "frontend\index.html" -Encoding UTF8
+
+          @'
+          import { defineConfig } from 'vite'
+          import react from '@vitejs/plugin-react'
+          import tailwindcss from '@tailwindcss/vite'
+          export default defineConfig({
+            base: './',
+            plugins: [react(), tailwindcss()],
+            build: { outDir: '../ui_dist', emptyOutDir: true }
+          })
+          '@ | Set-Content -Path "frontend\vite.config.js" -Encoding UTF8
+
+          @'
+          import React from 'react'
+          import ReactDOM from 'react-dom/client'
+          import App from './App.jsx'
+          import './index.css'
+          ReactDOM.createRoot(document.getElementById('root')).render(
+            <React.StrictMode><App /></React.StrictMode>
+          )
+          '@ | Set-Content -Path "frontend\src\main.jsx" -Encoding UTF8
+
+          '@import "tailwindcss";' | Set-Content -Path "frontend\src\index.css" -Encoding UTF8
+          Copy-Item -Path "App.jsx" -Destination "frontend\src\App.jsx" -Force
+
+          Set-Location frontend
+          npm install
+          npm run build
+
+      - name: 5. 安装依赖（录制内核 + 桌面壳 + faster-whisper + NVIDIA CUDA 12）
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pywebview pystray pillow pyinstaller httpx
+          pip install faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12
+
+      - name: 6. 分别打包录制内核与桌面端
+        shell: pwsh
+        run: |
+          $extraPaths = @()
+          if (Test-Path "src") { $extraPaths += @("--paths", "src") }
+
+          pyinstaller --noconfirm --onefile --console `
+            --name "recorder_core" `
+            @extraPaths `
+            main.py
+
+          pyinstaller --noconfirm --onedir --windowed `
+            --name "DouyinLiveRecorder_GUI" `
+            --add-data "ui_dist;ui_dist" `
+            --collect-all faster_whisper `
+            --collect-all ctranslate2 `
+            --collect-all onnxruntime `
+            --collect-all av `
+            --collect-all nvidia.cublas `
+            --collect-all nvidia.cudnn `
+            desktop_main.py
+
+      - name: 7. 整合原版配置、内核与 FFmpeg
+        shell: pwsh
+        run: |
+          $out = "dist\DouyinLiveRecorder_GUI"
+          Copy-Item -Path "dist\recorder_core.exe" -Destination "$out\recorder_core.exe" -Force
+          Copy-Item -Path "ui_dist" -Destination "$out\ui_dist" -Recurse -Force
+          foreach ($dir in @("config", "douyinliverecorder", "src", "i18n")) {
+            if (Test-Path $dir) { Copy-Item -Path $dir -Destination "$out\$dir" -Recurse -Force }
+          }
+          foreach ($f in @("main.py", "msg_push.py", "i18n.py", "StopRecording.vbs")) {
+            if (Test-Path $f) { Copy-Item -Path $f -Destination "$out\" -Force }
+          }
+          $ffmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
+          if (-not $ffmpeg) {
+            choco install ffmpeg -y
+            $candidates = @(
+              "C:\ProgramData\chocolatey\bin\ffmpeg.exe",
+              (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
+            )
+            $ffmpeg = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if ($ffmpeg) { Copy-Item -Path $ffmpeg -Destination "$out\ffmpeg.exe" -Force }
+
+      - name: 8. 上传打包成品供下载
+        uses: actions/upload-artifact@v4
+        with:
+          name: DouyinLiveRecorder_Windows_GUI_Full
+          path: dist/DouyinLiveRecorder_GUI/
+          retention-days: 30
